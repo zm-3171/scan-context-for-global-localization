@@ -1,0 +1,5 @@
+/**:
+  ros__parameters:
+    pointcloudTopic: '/livox/lidar'
+    # pre process
+    map_path: '/home/c/dataset/liomap/'

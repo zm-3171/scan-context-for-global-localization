@@ -1,0 +1,100 @@
+roslaunch run_relocalize.launch
+    加载参数:
+        params.yaml
+    
+    launch:
+        module_relocolize.launch:
+            启动了四个节点
+                imuPreintegration
+                imageProjection         订阅点云,发布scan context
+                featureExtraction
+                globalLocalize scancontext
+
+        module_robot_state_publisher.launch
+            加载robot description参数
+            启动节点
+                robot_state_publisher
+
+        module_navsat.launch
+            启动节点
+                ekf_localization_node
+                navsat_transform_node
+            做了topic的重映射
+
+        module_rviz.launch
+            启动rviz
+
+
+globalLocalize.cpp
+    publish
+        pubKeyPoses                 "lio_sam/mapping/trajectory"
+        pubLaserCloudSurround       "lio_sam/mapping/map_global"
+        pubOdomAftMappedROS         "lio_sam/mapping/odometry"
+        pubPath                     "lio_sam/mapping/path"
+
+        pubMapWorld                 "lio_sam/mapping/cloud_map_map"
+        pubLaserCloudInWorld        "lio_sam/mapping/lasercloud_in_world"
+        pubOdomToMapPose            "lio_sam/mapping/pose_odomTo_map"
+
+        pubHistoryKeyFrames         "lio_sam/mapping/icp_loop_closure_history_cloud"
+        pubIcpKeyFrames             "lio_sam/mapping/icp_loop_closure_corrected_cloud"
+
+        pubRecentKeyFrames          "lio_sam/mapping/map_local"
+        pubRecentKeyFrame           "lio_sam/mapping/cloud_registered"
+        pubCloudRegisteredRaw       "lio_sam/mapping/cloud_registered_raw"
+
+
+    subscribe
+        Node                        Topic                               Callback
+        subLaserCloudInfo           "lio_sam/feature/cloud_info"        laserCloudInfoHandler
+        subGPS                      "lio_sam/gpsTopic"                  gpsHandler
+        subIniPoseFromRviz          "/initialpose"                      initialpose_callback
+
+    transformInTheWorld: 
+        应该是根据scan context计算的初始位置
+        有关联的是 
+            rviz 的 initialpose_callback
+            performSCLoopClosure();
+
+    initializedFlag: 判断目前global localization的进程
+    globalLocalizeThread() 全局定位线程,在main函数中调用的
+    ICPLocalizeInitialize()
+
+    performSCLoopClosure()
+        在历史数据中搜索最接近的scan context, 生成对应位置的point clouds, 根据 ICP 是否收敛判断是否构成闭环
+        如果构成闭环, 更新 transformInTheWorld
+        在这里没有给 ICP 提供初始位姿估计
+        在 laserCloudInfoHandler() 中被调用
+
+
+    globalLocalizeThread()
+        if NonInitialized:
+            ICPLocalizeInitialize();
+        if Initializing:
+            do nothing
+        if Initialized:
+            ICPscanMatchGlobal();
+
+
+    ICPLocalizeInitialize()
+
+        代码的整体功能是使用点云库（PCL）中的两种算法，正态分布变换（NDT）和迭代最近点（ICP），来对点云数据进行配准。配准是指在不同坐标系中获取的点云数据之间找到最佳的对应关系，使得两个点云能够在同一坐标系中尽可能地重合。
+        - `pcl::NormalDistributionsTransform<PointType, PointType> ndt;` 创建了一个NDT对象。NDT是一种用于点云配准的算法，它通过使用正态分布模型来匹配点云数据⁶。
+        - `ndt.setTransformationEpsilon(0.01);` 设置了变换矩阵的收敛条件，如果两次迭代的变换矩阵的差异小于这个值，则认为已经收敛⁶。
+        - `ndt.setResolution(1.0);` 设置了NDT算法中使用的体素网格的分辨率。分辨率越高，创建的体素网格就越密集，配准的精度可能会更高，但计算量也会增加⁶。
+        - `pcl::IterativeClosestPoint<PointType, PointType> icp;` 创建了一个ICP对象。ICP是另一种点云配准算法，它通过迭代的方式，寻找最近点对应关系来优化变换矩阵¹。
+        - `icp.setMaxCorrespondenceDistance(100);` 设置了ICP算法中搜索最近点对应关系时的最大距离。如果两个点之间的距离大于这个值，则不会被认为是对应点¹。
+        - `icp.setMaximumIterations(100);` 设置了ICP算法的最大迭代次数。迭代次数越多，可能会得到更精确的结果，但也会增加计算时间¹。
+        - `icp.setTransformationEpsilon(1e-6);` 和 `icp.setEuclideanFitnessEpsilon(1e-6);` 这两个函数都是设置ICP算法的收敛条件，分别对应变换矩阵和欧几里得距离的变化量¹。
+        - `icp.setRANSACIterations(0);` 设置了ICP算法中RANSAC的迭代次数。这里设置为0表示不使用RANSAC进行鲁棒性估计¹。
+        - `ndt.setInputSource(laserCloudIn);` 和 `ndt.setInputTarget(cloudGlobalMapDS);` 这两个函数分别设置了NDT算法的输入源点云和目标点云。
+        - `ndt.align(*unused_result_0, T_thisPose6DInWorld.matrix());` 使用NDT算法进行配准，结果存储在`unused_result_0`中，`T_thisPose6DInWorld.matrix()`提供了初始的变换矩阵。
+        - `icp.setInputSource(laserCloudIn);` 和 `icp.setInputTarget(cloudGlobalMapDS);` 这两个函数分别设置了ICP算法的输入源点云和目标点云。
+        - `icp.align(*unused_result, ndt.getFinalTransformation());` 使用ICP算法进行配准，结果存储在`unused_result`中，`ndt.getFinalTransformation()`提供了NDT算法配准后的变换矩阵作为ICP的初始猜测。
+
+    pubOdomToMapPose.publish(pose_odomTo_map);
+
+
+Q:
+    如何加载历史数据?
+        在代码中有两种, 从过去多个时刻的scan拼接成点云, 还有直接用的global map.
